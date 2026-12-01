@@ -26,7 +26,6 @@ const Booking = require('./models/Booking'); //[cite: 7]
 const Message = require('./models/message'); //[cite: 7]
 const Review = require('./models/Review'); //[cite: 7]
 const HostAgreement = require('./models/HostAgreement');
-const GuestIdentityDocument = require('./models/GuestIdentityDocument');
 const nearbyFoodRoute = require('./routes/nearbyFoodRoute');
 
 const app = express(); //[cite: 7]
@@ -128,40 +127,6 @@ const upload = multer({
         fieldSize: 50 * 1024 * 1024  // 50MB per text field
     }
 });
-
-// Guest identity documents are handled separately from public listing images.
-// They are memory-buffered, validated by file signature, AES-256-GCM encrypted,
-// and stored in MongoDB. They are never written under /uploads or served statically.
-const identityUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 30 } });
-function identityUploadMiddleware(req, res, next) {
-    identityUpload.single('identityDocument')(req, res, (error) => {
-        if (error) return res.status(400).json({ success: false, message: error.code === 'LIMIT_FILE_SIZE' ? 'ID document must be 5 MB or smaller.' : (error.message || 'Unable to receive ID document.') });
-        next();
-    });
-}
-function identityEncryptionKey() {
-    const raw = String(process.env.GUEST_ID_ENCRYPTION_KEY || '').trim();
-    if (!/^[a-fA-F0-9]{64}$/.test(raw)) return null;
-    return Buffer.from(raw, 'hex');
-}
-function detectIdentityMime(buffer) {
-    if (!buffer || buffer.length < 8) return null;
-    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
-    if (buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
-    if (buffer.subarray(0, 5).toString('ascii') === '%PDF-') return 'application/pdf';
-    return null;
-}
-function encryptIdentityBuffer(buffer, key) {
-    const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-    const encryptedData = Buffer.concat([cipher.update(buffer), cipher.final()]);
-    return { encryptedData, iv, authTag: cipher.getAuthTag() };
-}
-function decryptIdentityBuffer(document, key) {
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, document.iv);
-    decipher.setAuthTag(document.authTag);
-    return Buffer.concat([decipher.update(document.encryptedData), decipher.final()]);
-}
 
 // ============================================================
 // CLOUDINARY IMAGE STORAGE (OPTIONAL BUT RECOMMENDED)
@@ -297,23 +262,6 @@ if (!process.env.MONGODB_URI) {
 
 // --- BACKGROUND CRON JOBS ---[cite: 7]
 function initScheduledJobs() {
-    // Delete encrypted guest ID files 90 days after checkout by default.
-    // Override GUEST_ID_RETENTION_DAYS to match the platform's approved policy.
-    cron.schedule('30 2 * * *', async () => {
-        try {
-            const retentionDays = Math.max(1, Number(process.env.GUEST_ID_RETENTION_DAYS || 90));
-            const expired = await GuestIdentityDocument.deleteMany({ deleteAfter: { $lte: new Date() } });
-            if (expired.deletedCount) console.log(`[GUEST ID] Retention cleanup removed ${expired.deletedCount} expired documents (policy: ${retentionDays} days after checkout).`);
-        } catch (error) {
-            console.error('[GUEST ID] Retention cleanup failed:', error.message);
-        }
-    });
-
-    cron.schedule('*/30 * * * *', async () => {
-        try { await calendarSyncRouter.syncAll(); }
-        catch (error) { console.error('[CRON] Airbnb iCal sync error:', error.message); }
-    });
-
     cron.schedule('0 10 * * *', async () => {
         console.log('[CRON] Checking for completed stays to send review follow-up emails...'); //[cite: 7]
         if (!resend) {
@@ -908,11 +856,6 @@ app.get('/api/admin/host-agreements', authenticateToken, authorizeAdmin, async (
     }
 });
 
-// Airbnb iCalendar sync: authenticated host management routes + public tokenized export feeds.
-const calendarSyncRouter = require('./routes/calendarSync');
-app.get('/api/calendar/airbnb/:token.ics', calendarSyncRouter.exportFeed);
-app.use('/api/calendar', authenticateToken, calendarSyncRouter);
-
 // 4. Booking Routes[cite: 7]
 app.get('/api/bookings', authenticateToken, async (req, res) => {
     try {
@@ -968,73 +911,26 @@ app.get('/api/bookings/availability', async (req, res) => {
             });
         }
 
-        const property = await Homestay.findById(propertyId).select('roomTypes');
-        if (!property) return res.status(404).json({ success: false, message: 'Property not found.' });
-        const roomTypeId = String(req.query.roomTypeId || '');
-        if (Array.isArray(property.roomTypes) && property.roomTypes.length) {
-            const room = property.roomTypes.find(r => String(r._id) === roomTypeId);
-            if (!room) return res.status(400).json({ success: false, message: 'A valid room category is required.' });
-            const activeBookings = await Booking.find({ homestayId: propertyId, roomTypeId: room._id, status: { $in: ['Requested', 'Confirmed'] }, checkInDate: { $lt: parsedCheckOut }, checkOutDate: { $gt: parsedCheckIn } }).select('roomTypeUnits');
-            const ExternalCalendarEvent = require('./models/ExternalCalendarEvent');
-            const externalCount = await ExternalCalendarEvent.countDocuments({ propertyId, roomTypeId: room._id, status: 'active', startDate: { $lt: parsedCheckOut }, endDate: { $gt: parsedCheckIn } });
-            const usedUnits = activeBookings.reduce((sum, b) => sum + Math.max(1, Number(b.roomTypeUnits || 1)), 0) + externalCount;
-            const availableUnits = Math.max(0, Number(room.units || 1) - usedUnits);
-            return res.json({ success: true, available: availableUnits > 0, availableUnits });
-        }
-        const conflict = await Booking.findOne({ $or: [{ homestayId: propertyId }, { propertyId }], status: { $in: ['Requested', 'Confirmed'] }, checkInDate: { $lt: parsedCheckOut }, checkOutDate: { $gt: parsedCheckIn } }).select('_id');
-        return res.json({ success: true, available: !conflict, availableUnits: conflict ? 0 : 1 });
+        const conflict = await Booking.findOne({
+            $or: [
+                { homestayId: propertyId },
+                { propertyId: propertyId }
+            ],
+            status: { $in: ['Requested', 'Confirmed'] },
+            checkInDate: { $lt: parsedCheckOut },
+            checkOutDate: { $gt: parsedCheckIn }
+        }).select('_id checkInDate checkOutDate status');
+
+        return res.json({
+            success: true,
+            available: !conflict
+        });
     } catch (error) {
         console.error('Availability check error:', error);
         return res.status(500).json({
             success: false,
             message: 'Unable to check date availability.'
         });
-    }
-});
-
-// Private guest ID access: only the host who owns the booking's property (or an admin) can view it.
-app.get('/api/bookings/:id/identity-document', authenticateToken, async (req, res) => {
-    try {
-        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid Booking ID.' });
-        const booking = await Booking.findById(req.params.id).select('identityDocumentId propertyId homestayId hostEmail');
-        if (!booking || !booking.identityDocumentId) return res.status(404).json({ success: false, message: 'No ID document is attached to this booking.' });
-        const property = await Homestay.findById(booking.propertyId || booking.homestayId).select('ownerEmail host.email');
-        const hostEmail = String(property?.ownerEmail || property?.host?.email || booking.hostEmail || '').trim().toLowerCase();
-        const actorEmail = String(req.user?.email || '').trim().toLowerCase();
-        if (req.user?.role !== 'admin' && (!hostEmail || actorEmail !== hostEmail)) return res.status(403).json({ success: false, message: 'You are not authorised to view this identity document.' });
-        const doc = await GuestIdentityDocument.findById(booking.identityDocumentId).select('+encryptedData +iv +authTag');
-        if (!doc) return res.status(404).json({ success: false, message: 'ID document not found.' });
-        const key = identityEncryptionKey();
-        if (!key) return res.status(503).json({ success: false, message: 'Secure ID storage is not configured.' });
-        const clear = decryptIdentityBuffer(doc, key);
-        res.set({ 'Content-Type': doc.mimeType, 'Content-Length': String(clear.length), 'Content-Disposition': `inline; filename="${doc.originalName.replace(/["\\]/g, '_')}"`, 'Cache-Control': 'private, no-store, max-age=0', 'Pragma': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
-        return res.send(clear);
-    } catch (error) {
-        console.error('[GUEST ID] Secure document retrieval failed:', error.message);
-        return res.status(500).json({ success: false, message: 'Unable to retrieve the ID document.' });
-    }
-});
-
-app.patch('/api/bookings/:id/identity-verification', authenticateToken, async (req, res) => {
-    try {
-        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid Booking ID.' });
-        const nextStatus = String(req.body.status || '').trim().toLowerCase();
-        if (!['verified', 'rejected'].includes(nextStatus)) return res.status(400).json({ success: false, message: 'Status must be verified or rejected.' });
-        const booking = await Booking.findById(req.params.id);
-        if (!booking || !booking.identityDocumentId) return res.status(404).json({ success: false, message: 'ID document not found for this booking.' });
-        const property = await Homestay.findById(booking.propertyId || booking.homestayId).select('ownerEmail host.email');
-        const hostEmail = String(property?.ownerEmail || property?.host?.email || booking.hostEmail || '').trim().toLowerCase();
-        const actorEmail = String(req.user?.email || '').trim().toLowerCase();
-        if (req.user?.role !== 'admin' && (!hostEmail || actorEmail !== hostEmail)) return res.status(403).json({ success: false, message: 'You are not authorised to verify this guest ID.' });
-        booking.identityVerificationStatus = nextStatus;
-        booking.identityVerifiedAt = new Date();
-        booking.identityVerifiedBy = actorEmail;
-        await booking.save();
-        await GuestIdentityDocument.updateOne({ _id: booking.identityDocumentId }, { $set: { verificationStatus: nextStatus, verifiedAt: booking.identityVerifiedAt, verifiedBy: actorEmail } });
-        return res.json({ success: true, message: `Guest ID marked ${nextStatus}.`, data: { status: nextStatus, verifiedAt: booking.identityVerifiedAt } });
-    } catch (error) {
-        console.error('[GUEST ID] Verification update failed:', error.message);
-        return res.status(500).json({ success: false, message: 'Unable to update ID verification status.' });
     }
 });
 
@@ -1073,7 +969,7 @@ app.get('/api/bookings/:id', authenticateToken, async (req, res) => {
     }
 });
 
-app.post('/api/bookings', identityUploadMiddleware, async (req, res) => {
+app.post('/api/bookings', async (req, res) => {
     try {
         const {
             firstName,
@@ -1088,9 +984,7 @@ app.post('/api/bookings', identityUploadMiddleware, async (req, res) => {
             checkOut,
             guests,
             specialRequests,
-            userId,
-            roomTypeId,
-            roomTypeUnits
+            userId
         } = req.body;
 
         const guestEmail = String(email || guestInfo?.email || '').trim().toLowerCase();
@@ -1105,16 +999,6 @@ app.post('/api/bookings', identityUploadMiddleware, async (req, res) => {
             return res.status(400).json({ success: false, message: 'A valid email address is required.' });
         }
         if (!guestPhone) return res.status(400).json({ success: false, message: 'Phone number is required.' });
-
-        const documentType = String(req.body.identityDocumentType || '').trim();
-        const allowedDocumentTypes = ['driving_licence', 'voter_id', 'passport', 'masked_aadhaar', 'other_government_id'];
-        if (!allowedDocumentTypes.includes(documentType)) return res.status(400).json({ success: false, message: 'Please choose a valid government-issued ID type.' });
-        if (String(req.body.identityConsent || '') !== 'true') return res.status(400).json({ success: false, message: 'Please confirm consent for secure ID verification and storage.' });
-        if (!req.file) return res.status(400).json({ success: false, message: 'Please upload your ID document to submit the booking request.' });
-        const detectedMime = detectIdentityMime(req.file.buffer);
-        if (!detectedMime || detectedMime !== req.file.mimetype) return res.status(400).json({ success: false, message: 'Unsupported or invalid ID file. Upload a genuine JPG, PNG or PDF file.' });
-        const encryptionKey = identityEncryptionKey();
-        if (!encryptionKey) return res.status(503).json({ success: false, message: 'Secure ID storage is not configured yet. Please contact StayGuwahati support.' });
 
         const targetId = homestayId || propertyId || req.body.id;
         if (!targetId || !mongoose.Types.ObjectId.isValid(targetId)) {
@@ -1144,28 +1028,18 @@ app.post('/api/bookings', identityUploadMiddleware, async (req, res) => {
 
         const nights = Math.ceil((parsedCheckOut - parsedCheckIn) / (1000 * 60 * 60 * 24));
         const guestCount = Math.max(1, Number(guests) || 1);
-        let selectedRoom = null;
-        let requestedUnits = Math.max(1, Math.floor(Number(roomTypeUnits) || 1));
-        let nightlyRate = Number(property.pricePerNight || 0);
-        if (Array.isArray(property.roomTypes) && property.roomTypes.length) {
-            selectedRoom = property.roomTypes.find(r => String(r._id) === String(roomTypeId || ''));
-            if (!selectedRoom) return res.status(400).json({ success: false, message: 'Please select a valid room category.' });
-            if (guestCount > Number(selectedRoom.maxGuests || 1) * requestedUnits) return res.status(400).json({ success: false, message: 'The selected room category cannot accommodate this number of guests.' });
-            if (requestedUnits > Number(selectedRoom.units || 1)) return res.status(400).json({ success: false, message: 'Requested room quantity exceeds available inventory.' });
-            nightlyRate = Number(selectedRoom.pricePerNight || 0);
-        }
-        const serverTotal = nightlyRate * nights * requestedUnits;
+        const nightlyRate = Number(property.pricePerNight || 0);
+        const serverTotal = nightlyRate * nights;
 
-        // Validate inventory by room category, including Airbnb iCal blocks.
-        if (selectedRoom) {
-            const activeBookings = await Booking.find({ homestayId: property._id, roomTypeId: selectedRoom._id, status: { $in: ['Requested', 'Confirmed'] }, checkInDate: { $lt: parsedCheckOut }, checkOutDate: { $gt: parsedCheckIn } }).select('roomTypeUnits');
-            const ExternalCalendarEvent = require('./models/ExternalCalendarEvent');
-            const externalCount = await ExternalCalendarEvent.countDocuments({ propertyId: property._id, roomTypeId: selectedRoom._id, status: 'active', startDate: { $lt: parsedCheckOut }, endDate: { $gt: parsedCheckIn } });
-            const usedUnits = activeBookings.reduce((sum, b) => sum + Math.max(1, Number(b.roomTypeUnits || 1)), 0) + externalCount;
-            if (usedUnits + requestedUnits > Number(selectedRoom.units || 1)) return res.status(409).json({ success: false, message: 'This room category is fully booked for those dates. Please choose different dates or another room category.' });
-        } else {
-            const conflict = await Booking.findOne({ homestayId: property._id, status: { $in: ['Requested', 'Confirmed'] }, checkInDate: { $lt: parsedCheckOut }, checkOutDate: { $gt: parsedCheckIn } });
-            if (conflict) return res.status(409).json({ success: false, message: 'These dates are already requested or booked. Please choose different dates.' });
+        // Do not allow overlapping requested/confirmed bookings.
+        const conflict = await Booking.findOne({
+            homestayId: property._id,
+            status: { $in: ['Requested', 'Confirmed'] },
+            checkInDate: { $lt: parsedCheckOut },
+            checkOutDate: { $gt: parsedCheckIn }
+        });
+        if (conflict) {
+            return res.status(409).json({ success: false, message: 'These dates are already requested or booked. Please choose different dates.' });
         }
 
         const hostEmail = String(property.ownerEmail || property.host?.email || '').trim().toLowerCase();
@@ -1190,13 +1064,9 @@ app.post('/api/bookings', identityUploadMiddleware, async (req, res) => {
             checkOutDate: parsedCheckOut,
             hostEmail,
             nights,
+            guests: guestCount,
             totalPrice: serverTotal,
             nightlyRate,
-            roomTypeId: selectedRoom?._id || null,
-            roomTypeName: selectedRoom?.name || '',
-            roomTypePrice: selectedRoom ? nightlyRate : 0,
-            roomTypeUnits: selectedRoom ? requestedUnits : 1,
-            guests: guestCount,
             specialRequests: String(specialRequests || '').trim(),
             paymentMethod: 'direct_to_host',
             commissionRate: bookingCommissionRate,
@@ -1207,30 +1077,6 @@ app.post('/api/bookings', identityUploadMiddleware, async (req, res) => {
         });
 
         await booking.save();
-        try {
-            const encrypted = encryptIdentityBuffer(req.file.buffer, encryptionKey);
-            const safeName = String(req.file.originalname || 'guest-id').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100);
-            const identityDocument = await GuestIdentityDocument.create({
-                bookingId: booking._id,
-                propertyId: property._id,
-                guestEmail,
-                documentType,
-                originalName: safeName,
-                mimeType: detectedMime,
-                ...encrypted,
-                size: req.file.size,
-                deleteAfter: new Date(parsedCheckOut.getTime() + Math.max(1, Number(process.env.GUEST_ID_RETENTION_DAYS || 90)) * 24 * 60 * 60 * 1000),
-                verificationStatus: 'pending'
-            });
-            booking.identityDocumentId = identityDocument._id;
-            booking.identityDocumentType = documentType;
-            booking.identityVerificationStatus = 'pending';
-            await booking.save();
-        } catch (identityError) {
-            await GuestIdentityDocument.deleteMany({ bookingId: booking._id });
-            await Booking.deleteOne({ _id: booking._id });
-            throw identityError;
-        }
 
         // Send a request email, not a confirmation email. The booking is only confirmed after host approval.
         if (resend) {
@@ -1295,16 +1141,14 @@ app.patch('/api/bookings/:id/status', authenticateToken, async (req, res) => {
         }
 
         if (newStatus === 'Confirmed') {
-            const sameInventoryQuery = { _id: { $ne: booking._id }, homestayId: booking.propertyId || booking.homestayId?._id || booking.homestayId, status: { $in: ['Requested', 'Confirmed'] }, checkInDate: { $lt: booking.checkOutDate }, checkOutDate: { $gt: booking.checkInDate } };
-            if (booking.roomTypeId) sameInventoryQuery.roomTypeId = booking.roomTypeId;
-            const overlapping = await Booking.find(sameInventoryQuery).select('roomTypeUnits');
-            const ExternalCalendarEvent = require('./models/ExternalCalendarEvent');
-            const externalCount = booking.roomTypeId ? await ExternalCalendarEvent.countDocuments({ propertyId: booking.propertyId || booking.homestayId?._id || booking.homestayId, roomTypeId: booking.roomTypeId, status: 'active', startDate: { $lt: booking.checkOutDate }, endDate: { $gt: booking.checkInDate } }) : 0;
-            const propertyForInventory = booking.roomTypeId ? await Homestay.findById(booking.propertyId || booking.homestayId?._id || booking.homestayId).select('roomTypes') : null;
-            const roomForInventory = propertyForInventory?.roomTypes?.find(r => String(r._id) === String(booking.roomTypeId));
-            const occupied = overlapping.reduce((sum, b) => sum + Math.max(1, Number(b.roomTypeUnits || 1)), 0) + externalCount;
-            const capacity = roomForInventory ? Number(roomForInventory.units || 1) : 1;
-            if ((!booking.roomTypeId && overlapping.length) || (booking.roomTypeId && (!roomForInventory || occupied + Math.max(1, Number(booking.roomTypeUnits || 1)) > capacity))) return res.status(409).json({ success: false, message: 'Those dates no longer have enough availability in this room category.' });
+            const conflict = await Booking.findOne({
+                _id: { $ne: booking._id },
+                homestayId: booking.homestayId,
+                status: 'Confirmed',
+                checkInDate: { $lt: booking.checkOutDate },
+                checkOutDate: { $gt: booking.checkInDate }
+            });
+            if (conflict) return res.status(409).json({ success: false, message: 'Those dates have already been confirmed for another guest.' });
         }
 
         booking.status = newStatus;
@@ -1906,11 +1750,11 @@ app.post('/api/messages/webhook', async (req, res) => {
     }
 }); //[cite: 7]
 
-// 5. File Upload (Supports up to 10 photos/images under flexible field keys)
+// 5. File Upload (Supports up to 20 total photos/images under flexible field keys)
 app.post('/api/upload-images', (req, res) => {
     const multiUpload = upload.fields([
-        { name: 'photos', maxCount: 10 },
-        { name: 'images', maxCount: 10 }
+        { name: 'photos', maxCount: 20 },
+        { name: 'images', maxCount: 20 }
     ]);
 
     multiUpload(req, res, async (err) => {
@@ -1940,6 +1784,19 @@ app.post('/api/upload-images', (req, res) => {
                 return res.status(400).json({
                     success: false,
                     message: 'No image files uploaded.'
+                });
+            }
+
+            // Enforce a combined limit across both supported field names.
+            // This prevents clients from bypassing the 20-photo cap by
+            // splitting files between `photos` and `images`.
+            if (uploadedFiles.length > 20) {
+                await Promise.all(uploadedFiles.map(file =>
+                    fs.promises.unlink(file.path).catch(() => undefined)
+                ));
+                return res.status(400).json({
+                    success: false,
+                    message: 'A maximum of 20 images can be uploaded per request.'
                 });
             }
 

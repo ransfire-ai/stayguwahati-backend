@@ -44,7 +44,7 @@ const homestaySchema = new mongoose.Schema(
                 'Narengi',
                 'Paltan Bazar',
                 'Pan Bazar',
-                'Rehabari',
+                'Hatigaon',
                 'Rukminigaon',
                 'Silpukhuri',
                 'Six Mile',
