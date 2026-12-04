@@ -2272,12 +2272,25 @@ app.put('/api/homestays/:id', authenticateToken, async (req, res) => {
             'locality',
             'description',
             'pricePerNight',
+            'bedrooms',
+            'bathrooms',
+            'roomTypes',
             'lat',
             'lng',
             'images',
             'features',
             'isAvailable'
         ];
+
+        // Room inventory is editable by the property owner. Validate the
+        // container before assigning it; the Homestay schema validates each
+        // room's name, units, guest capacity, price and kitchen setting on save.
+        if (req.body.roomTypes !== undefined && !Array.isArray(req.body.roomTypes)) {
+            return res.status(400).json({
+                success: false,
+                message: 'roomTypes must be an array.'
+            });
+        }
 
         editableFields.forEach((field) => {
             if (req.body[field] !== undefined) {
