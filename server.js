@@ -14,6 +14,8 @@ const cron = require('node-cron'); //[cite: 7]
 
 // Initialize Resend & Twilio safely[cite: 7]
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null; //[cite: 7]
+const ADMIN_NOTIFICATION_EMAIL = String(process.env.ADMIN_NOTIFICATION_EMAIL || 'stayguwahati@gmail.com').trim().toLowerCase();
+const escapeEmailHtml = (value) => String(value ?? '').replace(/[&<>\"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', "'": '&#39;' }[char]));
 const twilioClient = process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN 
     ? twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN) //[cite: 7]
     : null; //[cite: 7]
@@ -1098,6 +1100,17 @@ app.post('/api/bookings', async (req, res) => {
                     subject: `New booking request: ${property.title}`,
                     html: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;color:#0f172a"><h2>New Booking Request</h2><p><strong>${finalFirstName} ${finalLastName}</strong> requested a stay at <strong>${property.title}</strong>.</p><p>Dates: ${parsedCheckIn.toISOString().split('T')[0]} to ${parsedCheckOut.toISOString().split('T')[0]}<br>Guests: ${guestCount}<br>Total: ₹${serverTotal.toLocaleString('en-IN')}<br>Guest phone: ${guestPhone}<br>Guest email: ${guestEmail}</p><p>Open your StayGuwahati host dashboard to accept or reject the request.</p></div>`
                 }).catch(e => console.error('Host request email error:', e.message)));
+            }
+
+            // Notify StayGuwahati admin for every newly saved booking request.
+            // Email failure is logged but must never undo or block the booking.
+            if (ADMIN_NOTIFICATION_EMAIL) {
+                emailTasks.push(resend.emails.send({
+                    from: process.env.FROM_EMAIL || 'StayGuwahati <onboarding@resend.dev>',
+                    to: ADMIN_NOTIFICATION_EMAIL,
+                    subject: `Admin alert: New booking request – ${property.title}`,
+                    html: `<div style="font-family:Arial,sans-serif;max-width:640px;margin:auto;color:#0f172a"><h2>New StayGuwahati Booking Request</h2><p>A guest has submitted a new booking request. The request is <strong>awaiting host approval</strong>; it is not yet a confirmed booking.</p><table cellpadding="8" cellspacing="0" style="border-collapse:collapse;width:100%"><tr><td><strong>Booking ID</strong></td><td>${escapeEmailHtml(booking._id)}</td></tr><tr><td><strong>Property</strong></td><td>${escapeEmailHtml(property.title)}</td></tr><tr><td><strong>Locality</strong></td><td>${escapeEmailHtml(property.locality || 'Guwahati')}</td></tr><tr><td><strong>Guest</strong></td><td>${escapeEmailHtml(`${finalFirstName} ${finalLastName || ''}`)}</td></tr><tr><td><strong>Guest email</strong></td><td>${escapeEmailHtml(guestEmail)}</td></tr><tr><td><strong>Guest phone</strong></td><td>${escapeEmailHtml(guestPhone)}</td></tr><tr><td><strong>Check-in</strong></td><td>${parsedCheckIn.toISOString().split('T')[0]}</td></tr><tr><td><strong>Check-out</strong></td><td>${parsedCheckOut.toISOString().split('T')[0]}</td></tr><tr><td><strong>Nights</strong></td><td>${nights}</td></tr><tr><td><strong>Guests</strong></td><td>${guestCount}</td></tr><tr><td><strong>Estimated total</strong></td><td>₹${serverTotal.toLocaleString('en-IN')}</td></tr><tr><td><strong>Host email</strong></td><td>${escapeEmailHtml(hostEmail || 'Not available')}</td></tr><tr><td><strong>Special requests</strong></td><td>${escapeEmailHtml(String(specialRequests || '').trim() || 'None')}</td></tr></table><p>Please open the StayGuwahati admin dashboard to review this request.</p></div>`
+                }).catch(e => console.error('Admin booking notification email error:', e.message)));
             }
             await Promise.all(emailTasks);
         }
